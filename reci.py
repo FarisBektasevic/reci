@@ -3,11 +3,13 @@
 Radi u pozadini (pythonw, bez prozora), kao Windows Win+H: dok snima i prepoznaje,
 na dnu ekrana stoji mala traka koja ne krade fokus.
 
-Tok:  desni Ctrl ↓ → mikrofon → desni Ctrl ↑ → Whisper (Groq) → rečnik → lektor (Groq) → ćirilica→latinica → Ctrl+V
+Tok:  desni Ctrl ↓ → mikrofon → desni Ctrl ↑ → Scribe / Whisper → rečnik → lektor (Groq) → ćirilica→latinica → Ctrl+V
 
-Prepoznavanje ide preko interneta (računar se ne opterećuje):
-  - Groq Whisper large-v3 + lektor (qwen) — ako postoji GROQ_API_KEY (env, .env pored programa, %LOCALAPPDATA%\\reci\\.env)
-  - Google Web Speech (besplatno, bez naloga) — rezerva ako Groq-a nema ili zakaže
+Prepoznavanje ide preko interneta (računar se ne opterećuje), prvi motor koji uspe:
+  - ElevenLabs Scribe v2 — ako postoji ELEVENLABS_API_KEY (najtačniji, ne izmišlja na tišini)
+  - Groq Whisper large-v3 — ako postoji GROQ_API_KEY; Groq radi i lektora (qwen)
+  - Google Web Speech (besplatno, bez naloga) — poslednja rezerva
+  Ključevi se traže u: env, .env pored programa, %LOCALAPPDATA%\\reci\\.env
 
 Pri prvom pokretanju pita za Groq ključ (može i bez) i da li da se pali sa Windowsom.
 Pokretanje: Reci.exe ili start.bat. Gašenje: ugasi.bat. Log: %LOCALAPPDATA%\\reci\\reci.log
@@ -280,14 +282,13 @@ def lektor_groq(text: str, key: str) -> str:
     return fixed
 
 
-# --- A/B test motora (privremeno) ------------------------------------------------
-# Uključuje se sa RECI_AB=1 + ELEVENLABS_API_KEY u .env. Svaki snimak ide paralelno i na
-# ElevenLabs Scribe; korisniku se lepi Whisper kao i inače, a par (whisper, scribe) + WAV
-# se čuvaju u %LOCALAPPDATA%\reci\ab\ za kasnije ocenjivanje (ab_review.py).
+# --- ElevenLabs Scribe -------------------------------------------------------------
+# Glavni motor od 22.10.2026. A/B test (120 snimaka, 15 min): ~2× manje grešaka od Whispera i
+# nijednom nije izmislio tekst na tišini (Whisper 22×). Besplatan plan ≈ 145 min/mesec
+# (~68 kredita po minuti zvuka); kad se potroši, ide se na Whisper.
 
-AB_DIR = DATA_DIR / "ab"
-AB_LOG = AB_DIR / "ab.jsonl"
 SCRIBE_MODEL = "scribe_v2"
+SCRIBE_COOLDOWN_S = 1800   # posle odbijanja (krediti potrošeni, limit, loš ključ) Scribe se preskače 30 min
 
 
 def transcribe_scribe(samples: np.ndarray, key: str) -> str:
@@ -297,30 +298,10 @@ def transcribe_scribe(samples: np.ndarray, key: str) -> str:
         headers={"xi-api-key": key},
         files={"file": ("reci.wav", to_wav(samples), "audio/wav")},
         data={"model_id": SCRIBE_MODEL, "language_code": "srp", "tag_audio_events": "false"},
-        timeout=60,
+        timeout=30,
     )
     r.raise_for_status()
     return r.json().get("text", "")
-
-
-def ab_record(samples: np.ndarray, whisper_raw: str, scribe_key: str):
-    """U svom threadu: pošalje snimak na Scribe, sačuva WAV + oba teksta u ab.jsonl."""
-    import json
-    from datetime import datetime
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    AB_DIR.mkdir(parents=True, exist_ok=True)
-    wav_path = AB_DIR / f"{ts}.wav"
-    wav_path.write_bytes(to_wav(samples))
-    try:
-        scribe_raw = to_latin(transcribe_scribe(samples, scribe_key)).strip()
-    except Exception as e:
-        log.exception("Scribe nije uspeo")
-        scribe_raw = f"<greška: {e}>"
-    rec = {"ts": ts, "secs": round(len(samples) / SAMPLE_RATE, 1), "wav": wav_path.name,
-           "whisper": whisper_raw, "scribe": scribe_raw}
-    with AB_LOG.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    log.info("A/B zabeležen: %s", ts)
 
 
 # --- rečnik ---------------------------------------------------------------------
@@ -479,7 +460,8 @@ class Reci:
     def __init__(self, ui: Indicator):
         self.ui = ui
         self.groq_key = load_groq_key()
-        self.scribe_key = env_value("ELEVENLABS_API_KEY") if env_value("RECI_AB") == "1" else None
+        self.scribe_key = env_value("ELEVENLABS_API_KEY")
+        self.scribe_off_until = 0.0  # Scribe odbio (krediti/limit) → preskače se do ovog trenutka
         self.held = False           # desni Ctrl trenutno držan (auto-repeat se ignoriše)
         self.recording = False
         self.live = False           # mikrofon je počeo da šalje pravi zvuk (ne samo nule zagrevanja)
@@ -586,24 +568,37 @@ class Reci:
         threading.Thread(target=self._process, args=(samples,), daemon=True).start()
 
     # --- prepoznavanje ---------------------------------------------------
+    def engines(self) -> list[tuple[str, callable]]:
+        """Motori po redu pokušaja — prvi koji uspe."""
+        out = []
+        if self.scribe_key and time.time() >= self.scribe_off_until:
+            out.append(("Scribe", lambda s: transcribe_scribe(s, self.scribe_key)))
+        if self.groq_key:
+            out.append(("Groq Whisper", lambda s: transcribe_groq(s, self.groq_key)))
+        out.append(("Google", transcribe_google))
+        return out
+
     def _process(self, samples: np.ndarray):
+        import requests
         secs = len(samples) / SAMPLE_RATE
-        engine = "Groq Whisper" if self.groq_key else "Google"
         self.ui.show("Prepoznajem", "processing", f"{secs:.0f} s govora")
-        log.info("Prepoznajem %.1fs preko %s", secs, engine)
-        try:
-            if self.groq_key:
-                try:
-                    text = transcribe_groq(samples, self.groq_key)
-                except Exception:  # limit, loš ključ, Groq pao → Google za ovu poruku
-                    log.exception("Groq nije uspeo, prelazim na Google")
-                    self.ui.show("Prepoznajem", "processing", "rezerva: Google")
-                    text = transcribe_google(samples)
-            else:
-                text = transcribe_google(samples)
-        except Exception as e:  # ni mreže nema
-            log.exception("Greška pri prepoznavanju")
-            self.ui.show("Greška", "error", str(e)[:44], 3500)
+        text, err = None, None
+        for i, (name, fn) in enumerate(self.engines()):
+            if i:
+                self.ui.show("Prepoznajem", "processing", f"rezerva: {name}")
+            log.info("Prepoznajem %.1fs preko %s", secs, name)
+            try:
+                text = fn(samples)
+                break
+            except Exception as e:   # krediti, limit, loš ključ, VPN, servis pao → sledeći motor
+                err = e
+                log.exception("%s nije uspeo, prelazim na sledeći", name)
+                code = e.response.status_code if isinstance(e, requests.HTTPError) and e.response is not None else None
+                if name == "Scribe" and code in (401, 402, 403, 429):
+                    self.scribe_off_until = time.time() + SCRIBE_COOLDOWN_S
+                    log.info("Scribe odbio (%s) — preskačem ga %d min", code, SCRIBE_COOLDOWN_S // 60)
+        if text is None:              # ni mreže nema
+            self.ui.show("Greška", "error", str(err)[:44], 3500)
             winsound.Beep(300, 150)
             return
         text = to_latin(text).strip()
@@ -612,8 +607,6 @@ class Reci:
             self.ui.show("Ništa nije prepoznato", "error", "pokušajte ponovo", 2000)
             winsound.Beep(300, 150)
             return
-        if self.scribe_key and self.groq_key:
-            threading.Thread(target=ab_record, args=(samples, text, self.scribe_key), daemon=True).start()
         raw = text
         text = apply_recnik(text)
         if self.groq_key:
@@ -646,9 +639,7 @@ def main():
     first_run_setup(ui.root)
     r = Reci(ui)
     threading.Thread(target=r.watch_key, daemon=True).start()
-    engine = "Groq Whisper large-v3 + lektor" if r.groq_key else "Google (besplatno)"
-    if r.scribe_key:
-        engine += " | A/B: Scribe paralelno"
+    engine = " → ".join(name for name, _ in r.engines()) + (" | lektor: Groq" if r.groq_key else "")
     log.info("Reci spreman — drži %s | prepoznavanje: %s", HOLD_KEY.upper(), engine)
     ui.show("Reci je spreman", "info", "držite desni Ctrl dok pričate", 2500)
     ui.root.mainloop()

@@ -82,8 +82,9 @@ desni Ctrl ↓  ──►  mikrofon (16 kHz, mono)  ──►  desni Ctrl ↑
 |---|---|---|
 | Prečica | `keyboard.hook` prati desni Ctrl. Prvi `down` pali (auto-repeat se ignoriše), `up` gasi. Drugi taster tokom držanja = otkaz. | `Reci.on_key` |
 | Snimanje | `sounddevice.InputStream`, otvara se **tek na pritisak** (mikrofon nije stalno otvoren), zatvara na puštanje. | `Reci.start / stop` |
-| Whisper | Groq `whisper-large-v3`, `language=sr`, `prompt` = latinica/ekavica/žargon + `pojmovi.txt`. | `transcribe_groq`, `whisper_prompt` |
-| Google rezerva | `SpeechRecognition` → Google Web Speech `sr-RS`. Dugi snimci se seku na najtišem mestu (35–50 s). | `transcribe_google`, `split_on_silence` |
+| Scribe (glavni) | ElevenLabs `scribe_v2`, `language_code=srp`. Ako odbije (krediti potrošeni, limit, loš ključ: 401/402/403/429) → preskače se 30 min; ako pukne mreža → samo ta poruka ide dalje. Prazan odgovor (tišina) se **ne** šalje Whisperu. | `transcribe_scribe`, `Reci.engines` |
+| Whisper (rezerva) | Groq `whisper-large-v3`, `language=sr`, `prompt` = latinica/ekavica/žargon + `pojmovi.txt`. | `transcribe_groq`, `whisper_prompt` |
+| Google (poslednja rezerva) | `SpeechRecognition` → Google Web Speech `sr-RS`. Dugi snimci se seku na najtišem mestu (35–50 s). | `transcribe_google`, `split_on_silence` |
 | Rečnik | `recnik.txt`, cele reči, bez razlike velikih/malih. | `apply_recnik` |
 | Lektor | Groq chat `qwen/qwen3.8-27b`, `temperature=0`. Strog: samo padeži imenica/prideva, spojene/rastavljene reči, interpunkcija. **Ne sme** da menja lice/broj/vreme glagola, smisao, žargon, „je li”. Ako promeni dužinu van 0,6–1,5× → ignoriše se. Greška → original. | `lektor_groq`, `LEKTOR_PROMPT` |
 | Pilula | `tkinter` Canvas, zaobljena kroz `-transparentcolor`, `WS_EX_NOACTIVATE` da ne krade fokus (inače bi Ctrl+V otišao u nju). Stanja: spreman / sluša (pulsira + trakice jačine glasa iz RMS-a) / prepoznaje (tri tačke) / greška. | `Indicator` |
@@ -123,7 +124,8 @@ Normalna upotreba (20–50 poruka na sat) ne dolazi ni blizu. Ako Whisper udari 
 
 ## Tačnost — šta znamo
 
-- Whisper large-v3 je najbolji **besplatan** model za srpski; greši oko 2–3 % reči (jedna u 40). Nijedan besplatan sistem nije bez greške.
+- A/B na 120 pravih snimaka (21–22.10.2026, 15 min): na referentnim rečenicama Whisper **13 %** pogrešnih reči, Scribe **6,5 %**, Gemini 3.8 Flash ~4–5 % (ali ponekad zameni reč sinonimom i na tišini odgovara kao chatbot). Whisper je na tišini izmislio tekst 22×, Scribe nijednom → Scribe glavni, Whisper rezerva.
+- Scribe troši ~68 ElevenLabs kredita po minuti zvuka: besplatan plan (10.000) ≈ 145 min mesečno, Starter ≈ 7 h. Brojeve piše slovima.
 - Lektor sređuje padeže („sa oba sajtova” → „sa oba sajta”), ne i pogrešno prepoznate reči.
 - Šta pomaže, po redu uticaja: **1.** slušalice sa mikrofonom umesto onog u laptopu; **2.** bolji model (ElevenLabs Scribe / Google Chirp su po nezavisnim merenjima bolji za slovenske jezike, ali se plaćaju, ~0,4 €/sat govora); **3.** `pojmovi.txt` za imena.
 
@@ -147,7 +149,6 @@ Normalna upotreba (20–50 poruka na sat) ne dolazi ni blizu. Ako Whisper udari 
 
 - Ikonica u tray-u (status, gašenje, otvaranje loga) umesto Task Manager-a.
 - Druga prečica za engleski (bez prevođenja).
-- A/B Whisper vs Scribe na pravim snimcima.
 - Ton koji se stvarno čuje.
 - Potpisan `.exe`.
 
